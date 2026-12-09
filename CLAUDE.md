@@ -31,7 +31,7 @@ from `parameters.toml` (`tracer_opt`/`[wvt]`) and is image-agnostic — pick the
 | single-region WVT | Intel | `wrf-auto-runs-intel-wvt-sr:1.3` ✦ | `intel_wvt_sr/` ✦ | `wrf-wps-intel-wvt-sr-ubuntu:1.1` ✦ |
 | **multi-region WVT** | gfortran | `wrf-auto-runs-wvt-mr:1.3` ✦ | `gfortran_wvt_mr/` ✦ | `wrf-wps-wvt-mr-debian:1.2` ✦ |
 | **multi-region WVT** | Intel | **`wrf-auto-runs-intel-wvt:2.16`** (2.16, not built yet = the ERA5 steps are judged by return code (era5-s3-dl 0.2.2, era5_to_int 0.5.0: a missing or mislabelled ERA5 input now fails loudly instead of reaching metgrid as a truncated set) and a chunk's preprocessing is retried up to 3 times inside the job (`launcher/README.md`); pipeline-only; 2.15 = base 2.8, whose geogrid table falls back to GMTED2010 outside the LINZ DEM -- terrain was 0 m on every land cell outside NZ before -- and `run_geogrid` refuses flat land; 2.14 = nudging on for the whole run: `gfdda_end_h` from the simulation start, spin-up and restarts included, see the `[fdda]` bullet; 2.13 = pressure-level output + per-file `output_variables`, on base 2.7 whose init-time p/z-level diagnostics use dry θ; 2.12 = 2.11 + nested-domain SST updates; 2.11 = pipeline-only over base 2.6: intermediate input, output hook, `upload_end_frame`) | `intel_wvt/` | `wrf-wps-intel-wvt-ubuntu:2.8` |
-| **multi-region WVT, AVX-512** | Intel | `wrf-auto-runs-intel-wvt-avx512:1.10` (the 2.17 pipeline on base avx512 1.4: a `[hooks].match` that matches no delivered file name is refused before WPS; 1.9 = the 2.16 pipeline: ERA5 steps by return code + the in-job preprocessing retry; 1.8 = the 2.15 pipeline: the GMTED terrain fallback outside NZ; 1.7 = the 2.14 pipeline on base avx512 1.3; 1.6 = the 2.13 pipeline; 1.5 = the 2.12 pipeline: + the `SENTRY_DSN` env override and nested-domain SST updates; the forecast runner's base — needs an AVX-512 host) | `intel_wvt_avx512/` | `wrf-wps-intel-wvt-ubuntu-avx512:1.4` |
+| **multi-region WVT, AVX-512** | Intel | `wrf-auto-runs-intel-wvt-avx512:1.11` (the 2.18 pipeline on base avx512 1.4, for the SHEP 5-min runs: sub-hourly history intervals; the `PREC_ACC` landing refusal (⚠ refuses 39 existing `wrf-runs` configs, every `wrf_3k` one, whose d01 writes less often than a `PREC_ACC` nest); an `iofields` remove list so WRF never writes the fields the prune deletes; an `[afwa]` section. Only this image carries 2.18; the others get it at their next build. 1.10 = the 2.17 pipeline: a `[hooks].match` that matches no delivered file name is refused before WPS; 1.9 = the 2.16 pipeline: ERA5 steps by return code + the in-job preprocessing retry; 1.8 = the 2.15 pipeline: the GMTED terrain fallback outside NZ; 1.7 = the 2.14 pipeline on base avx512 1.3; 1.6 = the 2.13 pipeline; 1.5 = the 2.12 pipeline: + the `SENTRY_DSN` env override and nested-domain SST updates; the forecast runner's base — needs an AVX-512 host) | `intel_wvt_avx512/` | `wrf-wps-intel-wvt-ubuntu-avx512:1.4` |
 | reference (WRF 4.3.3) | gfortran | `wrf-auto-runs-wvt-ref:1.4` (1.4: the fixed geogrid table layered on; base frozen) | `gfortran_wvt_ref/` | `wrf-wps-wvt-ref-debian:1.0` |
 
 ✦ = **new scaffolding — build + validate on demand** (gfortran multi-region is the higher-risk
@@ -250,6 +250,29 @@ All Python modules live under `wrf-auto-runs/`.
 - **`[physics]`** / **`[dynamics]`** — Override defaults; all keys pass to their respective WRF namelist sections.
 - **`[fdda]`**, **`[bdy_control]`**, **`[grib2]`**, **`[namelist_quilt]`**, **`[diags]`** — Direct WRF namelist sections. All keys pass through via `apply_overrides()`.
 - **`[fdda]` nudging window (2.14 / avx512 1.7):** `gfdda_end_h` = hours from WRF's SIMULATION start (`xtime`'s origin: the real start incl. spin-up; on a restart the wrfrst's `SIMULATION_START_DATE`, `set_params._restart_nudging_window`) to `params.run_window()`'s end — the whole run, snapshotted in `set_chunk_dates` before it overwrites the dates. Before 2.14 it was the chunk length / `end − start_date`, so chunked runs were unnudged after chunk 1 and single-stage runs lost `begin_hours` at the end (wrf-model-eval OPEN_WORK, the nudging item). Guards: refusals in `set_params._check_nudging_config`, `utils.preflight_nudging` at the top of `monitor_wrf`, `utils.check_wrfout_nudging` at delivery. Tests: `tests/test_nudging_window.py` (20 mutants killed). The frozen `gfortran_wvt_ref/pipeline` keeps the old derivation — pin `gfdda_end_h` there (its README). **Proven in real WRF 2026-10-01** (`wrf-runs/projects/tests/nudging_fix/`, all 17 gates). Two consequences for anyone running nudged chunked jobs: (1) a restarted chunk is NOT bit-identical to a continuous run — WRF forms the nudging interpolation weight in float32 from minutes since the CHUNK start (`solve_em.F:336-342`), so any step that is not a whole number of minutes (C1's adaptive 96 s) reseeds the mesoscale at each seam (0.22 m low-passed z500; with nudging off, or a fixed 60 s step, it is bit-identical at 1-day seams) — chunk length is part of a run's configuration; (2) nudging costs +8.8 % per step tracers-off. Record: `wrf-model-eval/docs/wrf_restart_reproducibility.md`.
+
+- **Sub-hourly output, the `PREC_ACC` landing refusal, `iofields`, `[afwa]` (2.18 / avx512 1.11; written for SHEP,
+  wrf-model-eval `lab/2026-09_shep/README.md`; reviews `shep-config-plan-1`, `shep-code-1`):**
+  - **History intervals** are fractions of an hour (5 min = `0.08333333333333333`), converted to whole minutes
+    (`set_params.history_minutes`). A sub-hourly interval must divide a day. Only d01 steps to its output times and
+    the nests tile its step, so give d01 the finest interval.
+  - **`check_prec_acc_landing`** refuses a `prec_acc_dt` (default: each domain's history interval) that WRF is not
+    guaranteed to land on. Under adaptive stepping that is a multiple of d01's history interval or of the boundary
+    interval; with a fixed step, a whole number of that domain's steps. A missed reset runs the window on silently.
+    It is checked only on the namelist `wrf.exe` runs with: `main.first_pass_namelist` and ndown's preprocessing
+    namelist pass `check_landing=False`.
+  - **`iofields`:** when `[time_control.history_file]` is filtered, `set_params` writes `iofields_history.txt` (not
+    `wrf*`: `run_real` moves those) removing every history field the run can allocate that the prune would delete.
+    - The list comes from `registry_history_fields.py`, generated from the image's Registry by
+      `tools/gen_registry_history_fields.py`; **regenerate it when the base's Registry changes** (`--check` says
+      when).
+    - It is package-aware because WRF refuses more than 1000 names.
+    - The U/V staggered coordinates are never removed.
+    - `run_ndown.ndown_namelist` strips it, because ndown reads the parent's wrfout through the history masks.
+    - Expect ~100 "Variable not found" warnings per I/O call in `rsl.*.0000`: harmless.
+  - **`[afwa]`:** `*_opt` keys are written one per domain, the rest as given. ⚠ WRF switches an AFWA option that is
+    on for one domain on for every domain (`check_a_mundo.F:129-216`).
+  - Tests: `tests/test_subhourly_output.py` (42 mutants killed across the change).
 
 ## Domain Subsetting
 

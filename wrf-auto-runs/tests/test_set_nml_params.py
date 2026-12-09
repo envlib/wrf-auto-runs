@@ -137,6 +137,8 @@ class TestSetNmlParams:
     def test_domains_passthrough(self, mock_params, tmp_path):
         """Unknown keys in [domains] pass through to WRF &domains."""
         mock_params['domains']['use_adaptive_time_step'] = False
+        # 9 h: a whole number of every domain's fixed step (162, 54, 18 s), which PREC_ACC now needs
+        mock_params['time_control']['history_file']['interval_hours'] = [9, 9, 9]
 
         set_nml_params()
 
@@ -205,51 +207,54 @@ class TestPrecAccDt:
     start, so an archive stitched from independent runs cannot difference across a seam.
     """
 
+    # Values below are ones WRF can land on (TestPrecAccLanding): every window a multiple of domain 1's history
+    # interval or of the 3 h boundary interval. They were [24, 24, 1] h and 30 min before that refusal existed.
+
     def test_defaults_to_history_interval(self, mock_params, tmp_path):
         """No [physics] override -> prec_acc_dt mirrors history_interval, per domain."""
-        mock_params['time_control']['history_file']['interval_hours'] = [24, 24, 1]
+        mock_params['time_control']['history_file']['interval_hours'] = [1, 3, 3]
 
         set_nml_params()
 
         wrf = f90nml.read(tmp_path / 'namelist.input')
-        assert wrf['physics']['prec_acc_dt'] == [1440, 1440, 60]
+        assert wrf['physics']['prec_acc_dt'] == [60, 180, 180]
         assert wrf['physics']['prec_acc_dt'] == wrf['time_control']['history_interval']
 
     def test_user_override_wins(self, mock_params, tmp_path):
         """A [physics] value must survive: `physics` is built before the setdefault."""
-        mock_params['physics'] = {'prec_acc_dt': [30, 30, 30]}
+        mock_params['physics'] = {'prec_acc_dt': [60, 120, 180]}
 
         set_nml_params()
 
         wrf = f90nml.read(tmp_path / 'namelist.input')
-        assert wrf['physics']['prec_acc_dt'] == [30, 30, 30]
+        assert wrf['physics']['prec_acc_dt'] == [60, 120, 180]
 
     def test_user_scalar_is_broadcast(self, mock_params, tmp_path):
         """Scalar override broadcasts per domain (prec_acc_dt is in PHYSICS_PER_DOMAIN_FIELDS)."""
-        mock_params['physics'] = {'prec_acc_dt': 30}
+        mock_params['physics'] = {'prec_acc_dt': 120}
 
         set_nml_params()
 
         wrf = f90nml.read(tmp_path / 'namelist.input')
-        assert wrf['physics']['prec_acc_dt'] == [30, 30, 30]
+        assert wrf['physics']['prec_acc_dt'] == [120, 120, 120]
 
     def test_domain_subset_tracks_history_interval(self, mock_params, tmp_path):
         """Default follows the sliced history_interval, not the full-domain list."""
-        mock_params['time_control']['history_file']['interval_hours'] = [24, 24, 1]
+        mock_params['time_control']['history_file']['interval_hours'] = [1, 3, 3]
 
         set_nml_params(domains=[1, 3])
 
         wrf = f90nml.read(tmp_path / 'namelist.input')
-        assert wrf['physics']['prec_acc_dt'] == [1440, 60]
+        assert wrf['physics']['prec_acc_dt'] == [60, 180]
 
     def test_domain_subset_slices_user_override(self, mock_params, tmp_path):
         """A full-length [physics] override is sliced to the run domains."""
-        mock_params['physics'] = {'prec_acc_dt': [30, 45, 60]}
+        mock_params['physics'] = {'prec_acc_dt': [60, 120, 180]}
 
         set_nml_params(domains=[1, 3])
 
         wrf = f90nml.read(tmp_path / 'namelist.input')
-        assert wrf['physics']['prec_acc_dt'] == [30, 60]
+        assert wrf['physics']['prec_acc_dt'] == [60, 180]
 
 @pytest.fixture()
 def reset_chunked_flag():

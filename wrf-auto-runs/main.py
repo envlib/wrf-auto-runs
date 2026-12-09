@@ -96,16 +96,22 @@ RETRY_PAUSE_S = 120
 _ATTEMPT_LEFTOVERS = ('era5', 'sst', 'wrfout', 'ERA5:*', 'SST:*', 'WRF:*', 'met_em.*', 'metgrid.log*')
 
 
+def first_pass_namelist(domains_init):
+    """The first set_nml_params pass, before geogrid. A run of domains contiguous from 1 uses them; any other subset
+    (or ndown's [parent, target]) builds the namelist for every defined domain, so geogrid sees the whole tree. Never
+    the namelist wrf.exe runs with, so the PREC_ACC landing check is off: judged here, a subset's nests would be held
+    to a domain 1 the run does not have (review shep-code-1)."""
+    if domains_init[0] == 1 and all(d - i == 1 for i, d in enumerate(domains_init)):
+        return set_nml_params(domains_init, check_landing=False)
+    return set_nml_params(check_landing=False)
+
+
 def preprocess_chunk(chunk_start, chunk_end, remaining_begin_h, restart_state, run_uuid, src_n_domains, domains_init):
     """Every preprocessing step of one chunk, geogrid through the namelist upload. Safe to call again after a failure
     once _clean_attempt has run: every input it reads is re-made here. Returns what monitor_wrf needs."""
     params.set_chunk_dates(chunk_start, chunk_end, remaining_begin_h)
 
-    # First set_nml_params pass (matches existing pipeline)
-    if domains_init[0] == 1 and all([d - i == 1 for i, d in enumerate(domains_init)]):
-        _ = set_nml_params(domains_init)
-    else:
-        _ = set_nml_params()
+    first_pass_namelist(domains_init)
 
     print('-- Run geogrid.exe...')
     min_lon, min_lat, max_lon, max_lat = run_geogrid(src_n_domains, domains_init)
@@ -351,10 +357,7 @@ if __name__ == '__main__':
 
         print(f'-- domains: {domains}')
 
-        if domains_init[0] == 1 and all([domain - i == 1 for i, domain in enumerate(domains_init)]):
-            _ = set_nml_params(domains_init)
-        else:
-            _ = set_nml_params()
+        first_pass_namelist(domains_init)
 
         print('-- Run geogrid.exe...')
         min_lon, min_lat, max_lon, max_lat = run_geogrid(src_n_domains, domains_init)
@@ -362,7 +365,9 @@ if __name__ == '__main__':
         print('-- Top domain bounds:')
         print(min_lon, min_lat, max_lon, max_lat, sep=', ')
 
-        start_date, end_date, hour_interval, outputs = set_nml_params(domains_init)
+        # Under ndown this namelist only drives metgrid/real/ndown.exe; wrf.exe's is rebuilt after ndown.exe and
+        # checked there.
+        start_date, end_date, hour_interval, outputs = set_nml_params(domains_init, check_landing=not ndown_check)
 
         print(f'start date: {start_date}, end date: {end_date}, input hour interval: {hour_interval}')
 

@@ -121,7 +121,13 @@ duration_hours = 48
 interval_hours = 3                      # Boundary condition update interval in hours (this is the ERA5 input frequency)
 
 [time_control.history_file]
-interval_hours = [24, 1, 1, 1, 1, 1]    # wrfout output interval per domain (hours). Array must match domain count in [domains]. Must be integers.
+# wrfout output interval per domain (hours). Array must match domain count in [domains]. Each must be a whole number
+# of minutes: write 5 min as 0.08333333333333333 (1/12 to 17 digits). A sub-hourly interval must divide a day.
+# prec_acc_dt (PREC_ACC_C/NC windows) defaults to each domain's interval, and under adaptive stepping WRF lands exactly
+# only on multiples of domain 1's interval or of the boundary interval -- so a nest writing more often than domain 1
+# is refused while PREC_ACC is on. Only domain 1 steps to output times; give it the finest interval (2-D output on
+# domain 1 is cheap with output_variables).
+interval_hours = [1, 1, 1, 1, 1, 1]
 # Spin-up length in hours BEFORE start_date. The WRF integration runs from
 # (start_date - begin_hours) to end_date; wrfout is suppressed for the leading
 # begin_hours span via the namelist's history_begin_h_<n>. Set to 0 to disable spin-up.

@@ -5,6 +5,7 @@ Created on Mon Sep 22 17:21:47 2025
 
 @author: mike
 """
+import math
 from collections import OrderedDict
 
 import f90nml
@@ -14,6 +15,7 @@ import pendulum
 import params
 import utils
 import defaults
+import registry_history_fields
 from create_trmask import num_wvt_regions as count_wvt_regions
 from create_trmask import normalize_boundary_faces, resolve_relax_width
 
@@ -61,6 +63,142 @@ def broadcast_field(value, n_domains, domains, old_n_domains):
     if len(value) == n_domains:
         return list(value)
     raise ValueError(f'Array has {len(value)} values, expected {old_n_domains} (full domain count) or {n_domains} (run domain count)')
+
+
+def history_minutes(hours):
+    """[time_control.history_file] interval_hours -> whole minutes for WRF's history_interval.
+
+    Sub-hourly intervals are written as fractions of an hour (1/12 for 5 min, to 17 digits). A value that is not a
+    whole number of minutes is refused rather than truncated: int(0.0833 * 60) is 4, and a 4-min interval would also
+    window PREC_ACC (prec_acc_dt follows it) over 4 min without any error. 0 stays legal (that domain writes none), but
+    a positive value that rounds to 0 is refused, as are booleans and non-finite values.
+    """
+    bad = (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours))
+    minutes = 0.0 if bad else hours * 60
+    if bad or minutes < 0 or abs(minutes - round(minutes)) > 1e-6 or (minutes > 0 and round(minutes) == 0):
+        raise ValueError(f'[time_control.history_file] interval_hours {hours!r} must be a whole number of minutes, '
+                         f'>= 0 (write 5 min as 0.08333333333333333, i.e. 1/12 to 17 digits)')
+    return int(round(minutes))
+
+
+def frames_per_day(minutes):
+    """frames_per_outfile for one-day files. Whole hours keep the original arithmetic (a 9 h interval gives 2 frames,
+    as it always has); a sub-hourly or other non-whole-hour interval must divide the day exactly."""
+    if minutes == 0:
+        return 0
+    if minutes % 60 == 0:
+        return int(24 / (minutes // 60))
+    if 1440 % minutes:
+        raise ValueError(f'history interval {minutes} min is not a whole number of hours and does not divide a day '
+                         f'(1440 min), so the daily output files would not hold whole frames')
+    return 1440 // minutes
+
+
+def domain_time_steps(wrf_dom, n_domains):
+    """Each domain's fixed time step (s): domain 1's `time_step`, divided down the tree by parent_time_step_ratio.
+    The one place this is derived; the p-level check and check_prec_acc_landing both use it."""
+    parent_id = utils.to_list(wrf_dom['parent_id'])
+    ratio = utils.to_list(wrf_dom['parent_time_step_ratio'])
+    dts = []
+    for d in range(n_domains):
+        dts.append(float(wrf_dom['time_step']) if d == 0 else dts[parent_id[d] - 1] / ratio[d])
+    return dts
+
+
+def check_prec_acc_landing(prec_acc_dt, history_interval, interval_seconds, adaptive, step_to_output, dts=None):
+    """Refuse a prec_acc_dt that WRF's clock is not guaranteed to land on.
+
+    PREC_ACC_C/NC and SNOW_ACC_NC reset when the clock hits a multiple of prec_acc_dt exactly
+    (module_diag_misc.F: `IF (mod(curr_secs2, 60.*prec_acc_dt) == 0.)`). Under adaptive stepping only domain 1 steps
+    to chosen times -- to every boundary-condition time, and to its own history times when step_to_output_time is on
+    (adapt_timestep_em.F:286-322, the second block guarded by `.not. grid%nested`) -- and the nests tile its step. A
+    window that is not a multiple of one of those is missed whenever the step does not happen to divide it, and the
+    accumulator then runs on into the next window with no error. Seen in data: nests of a [3, 1, 1, 1] h run were up
+    to 16 s off the hour. With a fixed step (`dts`, one per domain) a window lands only if it is a whole number of
+    that domain's steps.
+    `history_interval` is the run's per-domain list (minutes), so its first entry is the run's domain 1.
+
+    Known limit: while d01 is stepping to a boundary time it does not also step to an output time
+    (adapt_timestep_em.F:321, `.not. stepping_to_bc`), so a d01 interval much finer than its step can still miss a
+    mark just before a boundary time. A replay in review shep-code-1 found misses at a 1-min interval on a 12 km d01
+    and none at 2, 5, 10 or 15 min. Not refused here.
+    """
+    if not adaptive:
+        bad = [(d + 1, p, dts[d]) for d, p in enumerate(prec_acc_dt)
+               if p and abs(p * 60 / dts[d] - round(p * 60 / dts[d])) > 1e-6]
+        if bad:
+            raise ValueError(f'prec_acc_dt with use_adaptive_time_step = false must be a whole number of time steps; '
+                             f'(domain, min, dt s): {bad}. Otherwise the PREC_ACC windows silently run into the next.')
+        return
+    marks = [interval_seconds / 60.0]
+    if step_to_output and history_interval[0] > 0:
+        marks.append(float(history_interval[0]))
+    bad = []
+    for d, p in enumerate(prec_acc_dt):
+        if p and not any(abs(p / m - round(p / m)) < 1e-9 for m in marks):
+            bad.append((d + 1, p))
+    if bad:
+        raise ValueError(
+            f'prec_acc_dt {bad} (domain, min): under adaptive stepping WRF only lands exactly on multiples of the '
+            f'boundary interval ({interval_seconds / 60:g} min) or of domain 1\'s history interval '
+            f'({history_interval[0]} min), so these PREC_ACC windows would silently run into the next one. Make '
+            f'domain 1\'s history interval divide them (2-D output on domain 1 is cheap), or set prec_acc_dt to 0 '
+            f'for those domains.'
+        )
+
+
+def iofields_remove_list(sections, keep):
+    """History fields to switch off with an iofields file: every field this run can allocate, minus `keep` and minus
+    NEVER_REMOVE.
+
+    `sections` are the namelist groups as written; a package is on when its key, read there or else at its Registry
+    default, equals its value on ANY domain, and counts as on when undecidable (key derived at run time). Leaving a
+    field out only means WRF writes it and the post-run prune deletes it; a field in `keep` is never listed. WRF
+    refuses more than 1000 names in the file (frame/module_domain.F, max_hst_mods), so a longer list raises here.
+
+    Known limits (review shep-code-1), each costing scratch only: WRF switches some packages on by routes the
+    condition does not show (any AFWA option forces afwa_diag_opt on; mp_physics 17 becomes 18; a scalar
+    bl_mynn_edmf reaches domain 1 only), so their fields are written and pruned afterwards. And a listed name the run
+    does not allocate draws a 'Variable not found' warning on every I/O call (~116 lines a call for SHEP's e2).
+    """
+    values = {}
+    for section in sections:
+        for k, v in section.items():
+            values[k.lower()] = v
+
+    def on(pkg):
+        key, value, default = registry_history_fields.PACKAGES[pkg]
+        if key is None:
+            return True
+        v = values.get(key, default)
+        if v is None:
+            return True
+        return any(int(x) == value for x in (v if isinstance(v, list) else [v]))
+
+    keep_lower = {k.lower() for k in keep} | {k.lower() for k in NEVER_REMOVE}
+    names = sorted(n for n, owners in registry_history_fields.HISTORY_FIELDS.items()
+                   if n.lower() not in keep_lower and (not owners or any(on(p) for p in owners)))
+    if len(names) > 1000:
+        raise ValueError(f'the iofields remove list has {len(names)} names; WRF refuses more than 1000 '
+                         f'(max_hst_mods). Request more fields in output_variables, or remove the filter.')
+    return names
+
+
+# Never on the iofields remove list: the staggered coordinates. WRF tags U with coordinates="XLONG_U XLAT_U XTIME"
+# (and V likewise), and `ncks -v` follows that attribute, so the prune has always delivered them beside a requested
+# U or V without their being on the keep list (review shep-code-1).
+NEVER_REMOVE = frozenset({'XLAT_U', 'XLONG_U', 'XLAT_V', 'XLONG_V'})
+
+# iofields lines: WRF reads at most 8000 characters a line and silently truncates the rest (modify_io_masks1).
+# 150 names stays far below that: the longest Registry history name is well under 50 characters.
+IOFIELDS_PER_LINE = 150
+
+
+def write_iofields(path, names, per_line=IOFIELDS_PER_LINE):
+    """`-:h:0:` lines removing `names` from history stream 0. WRF stops reading at the first empty line and allows
+    8000 characters per line (modify_io_masks1), so the names go in short lines with no blank line between."""
+    lines = [f'-:h:0:{",".join(names[i:i + per_line])}' for i in range(0, len(names), per_line)]
+    path.write_text('\n'.join(lines) + '\n')
 
 
 def validate_tracer_opt_uniform(dynamics):
@@ -265,9 +403,12 @@ def _scalarize(value):
     return value
 
 
-def set_nml_params(domains=None):
+def set_nml_params(domains=None, check_landing=True):
     """
     Build WPS and WRF namelists from scratch using defaults + TOML overrides.
+
+    check_landing: run check_prec_acc_landing. main passes False for a namelist wrf.exe will not run with (the first
+    all-domains pass, and ndown's preprocessing passes).
     """
     #########################################
     ### Read domain geometry from TOML [domains] section
@@ -419,6 +560,12 @@ def set_nml_params(domains=None):
     namelist_quilt = dict(defaults.WRF_NAMELIST_QUILT_DEFAULTS)
     fdda = {}
     grib2 = {}
+    ## &afwa: the *_opt switches are per domain (Registry/registry.afwa, max_domains) and are written one per domain;
+    ## the other three keys (afwa_ptype_ccn_tmp, afwa_ptype_tot_melt, afwa_bad_data_check) are scalars and pass as
+    ## given. ⚠ WRF then switches any option that is on for one domain on for EVERY domain (check_a_mundo.F:129-216),
+    ## so AFWA cannot be confined to a nest. Written only when the config has an [afwa] block.
+    afwa = {k: broadcast_field(v, n_domains, domains, old_n_domains) if k.endswith('_opt') else v
+            for k, v in (params.file.get('afwa') or {}).items()}
 
     ## Passthrough: unknown [domains] keys → WRF &domains
     domain_overrides = {k: v for k, v in params.file['domains'].items()
@@ -557,20 +704,12 @@ def set_nml_params(domains=None):
 
     # History intervals - list per domain (was dict keyed by domain number)
     history_intervals_raw = params.file['time_control']['history_file']['interval_hours']
-    history_intervals = [int(hi * 60) for hi in utils.to_list(history_intervals_raw)]
+    history_intervals = [history_minutes(hi) for hi in utils.to_list(history_intervals_raw)]
     history_interval_nml = broadcast_field(history_intervals, n_domains, domains, old_n_domains)
 
     wrf_tc['history_interval'] = history_interval_nml
 
-    n_hours_per_file = 24
-
-    frames_per_outfile = []
-    for hi in history_interval_nml:
-        if hi == 0:
-            frames_per_outfile.append(0)
-        else:
-            hours = int(hi / 60)
-            frames_per_outfile.append(int(n_hours_per_file / hours))
+    frames_per_outfile = [frames_per_day(hi) for hi in history_interval_nml]
 
     history_begin = int(params.file['time_control']['history_file']['begin_hours']) * 60
 
@@ -720,10 +859,7 @@ def set_nml_params(domains=None):
         if not wrf_dom.get('use_adaptive_time_step', False):
             # Without adaptive stepping WRF computes the diagnostic only on a step that ENDS on a multiple of
             # the interval (module_diagnostics_driver.F:820); any other output frame would carry stale values.
-            parent_id, ratio = utils.to_list(wrf_dom['parent_id']), utils.to_list(wrf_dom['parent_time_step_ratio'])
-            dts = []
-            for d in range(n_domains):
-                dts.append(float(wrf_dom['time_step']) if d == 0 else dts[parent_id[d] - 1] / ratio[d])
+            dts = domain_time_steps(wrf_dom, n_domains)
             bad = [(d + 1, iv, dt) for d, (iv, dt) in enumerate(zip(history_interval_nml, dts))
                    if abs(iv * 60 / dt - round(iv * 60 / dt)) > 1e-6]
             if bad:
@@ -775,6 +911,13 @@ def set_nml_params(domains=None):
     ## auxhist22_interval, and this file mutates such lists in place elsewhere (see
     ## max_step_increase_pct), so sharing one object across three namelist groups is a footgun.
     physics.setdefault('prec_acc_dt', list(history_interval_nml))
+    ## Only on the namelist wrf.exe will run: main's first all-domains pass (a domain subset or ndown) is judged
+    ## against a domain 1 the run does not have, and ndown's preprocessing namelist is rebuilt after ndown.exe.
+    if check_landing:
+        adaptive = bool(wrf_dom.get('use_adaptive_time_step', False))
+        check_prec_acc_landing(utils.to_list(physics['prec_acc_dt']), history_interval_nml, interval_hours * 3600,
+                               adaptive, bool(wrf_dom.get('step_to_output_time', True)),
+                               None if adaptive else domain_time_steps(wrf_dom, n_domains))
 
     ## Noah-MP symlink
     surface_physics = physics.get('sf_surface_physics', 4)
@@ -788,6 +931,20 @@ def set_nml_params(domains=None):
     #         check=False,
     #         cwd=params.wps_path.joinpath('geogrid'),
     #     )
+
+    ## iofields: when wrfout is filtered, tell WRF not to write what the post-run prune would delete. The remove list is
+    ## every history field this run can allocate (registry_history_fields, generated from the image's Registry) minus
+    ## the prune's own keep list -- one resolver, utils._history_keep_list, for both -- so the delivered file is the
+    ## same either way; only the bytes written to scratch and the write time change. The prune stays as the fallback
+    ## for anything the list misses. The file must not start with 'wrf': run_real moves data_path/wrf* into run_path.
+    history_request = utils.resolve_stream_variables(params.file, 'history')
+    if history_request:
+        sections = [wrf_tc, wrf_dom, physics, fdda, dynamics, bdy_control, diags, afwa]
+        remove = iofields_remove_list(sections, utils._history_keep_list(history_request))
+        iofields_path = params.wrf_nml_path.parent / 'iofields_history.txt'
+        write_iofields(iofields_path, remove)
+        wrf_tc['iofields_filename'] = [str(iofields_path)] * n_domains
+        wrf_tc['ignore_iofields_warning'] = True
 
     #############################################
     ### ASSEMBLE AND WRITE NAMELISTS
@@ -812,6 +969,8 @@ def set_nml_params(domains=None):
         ('grib2', grib2),
         ('namelist_quilt', namelist_quilt),
     ])
+    if afwa:
+        wrf_sections['afwa'] = afwa
 
     wrf_nml = f90nml.Namelist(wrf_sections)
 

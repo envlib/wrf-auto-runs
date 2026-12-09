@@ -82,6 +82,23 @@ def _promote_after_nested_ndown(post_n_domains):
             os.rename(geo_em_src, geo_em_dst)
 
 
+def ndown_namelist(wrf_nml):
+    """Edit the namelist in place for ndown.exe; return the boundary interval (s) ndown will write.
+
+    The iofields settings are removed: ndown.exe reads the parent's wrfout through input_history, which applies the
+    history masks first (share/input_wrf.F:125), so a remove list written for wrf.exe's OUTPUT would stop ndown reading
+    U, V, T, PH, QVAPOR and the rest (review shep-code-1). wrf.exe's namelist is rebuilt after ndown.exe with them.
+    """
+    tc = wrf_nml['time_control']
+    tc['io_form_auxinput2'] = 2
+    tc['fine_input_stream'] = [0, 2]  # Is this needed?
+    ndown_interval = tc['history_interval'][0] * 60
+    tc['interval_seconds'] = ndown_interval
+    for key in ('iofields_filename', 'ignore_iofields_warning'):
+        tc.pop(key, None)
+    return ndown_interval
+
+
 def run_ndown(run_uuid, mode="single", post_n_domains=None, del_old=True):
     """Run ndown.exe and promote its output into the wrf.exe input slot(s).
 
@@ -99,10 +116,7 @@ def run_ndown(run_uuid, mode="single", post_n_domains=None, del_old=True):
     os.rename(params.run_path.joinpath('wrfinput_d02'), params.run_path.joinpath('wrfndi_d02'))
 
     wrf_nml = f90nml.read(params.wrf_nml_path)
-    wrf_nml['time_control']['io_form_auxinput2'] = 2
-    wrf_nml['time_control']['fine_input_stream'] = [0, 2] # Is this needed?
-    ndown_interval = wrf_nml['time_control']['history_interval'][0] * 60
-    wrf_nml['time_control']['interval_seconds'] = ndown_interval
+    ndown_interval = ndown_namelist(wrf_nml)
 
     with open(params.wrf_nml_path, 'w') as nml_file:
        wrf_nml.write(nml_file)
